@@ -223,6 +223,45 @@ def qb_change_suggestion(previous_qb: str | None, current_qb: str | None) -> dic
     }
 
 
+def qb_change_review(qb_comparison: dict, injury_detail: list) -> dict:
+    """Turn a depth-chart QB1 comparison (data.load_qb_depth_comparison)
+    into review-only injury-review rows via qb_change_suggestion().
+
+    Returns {"flags": {team: [str]}, "suggested": {team: -points},
+    "detail": [rows]} in review_injuries()'s shapes, for the weekly
+    run to merge into the injury review. A team is skipped when its
+    previous QB is already in `injury_detail` as OUT/DOUBTFUL at QB:
+    that case is the injury report's job (full starter value), and
+    qb_change_suggestion() is explicitly not a substitute for it.
+    Nothing here is auto-applied (INJ_AUTO_APPLY stays False); the
+    rows exist so a QB change is VISIBLE in the Injury Review tab and
+    the Thursday review queue instead of passing silently.
+    """
+    flags: dict[str, list[str]] = {}
+    suggested: dict[str, float] = {}
+    detail = []
+    covered = {
+        (str(d[0]), str(d[1] or "").strip().upper())
+        for d in injury_detail
+        if len(d) >= 4 and str(d[2]).upper() == "QB" and str(d[3]).upper() in ("OUT", "DOUBTFUL")
+    }
+    for team, pair in sorted((qb_comparison or {}).items()):
+        if not isinstance(pair, dict):
+            continue
+        prev, cur = pair.get("previous_qb"), pair.get("current_qb")
+        res = qb_change_suggestion(prev, cur)
+        if res["suggested_pts"] <= 0:
+            continue
+        if (team, str(prev).strip().upper()) in covered:
+            continue  # injury report already flags the old QB -- don't double-count
+        pts = float(res["suggested_pts"])
+        suggested[team] = -pts
+        flags.setdefault(team, []).append(f"QB CHANGED ({prev} -> {cur}) -- review only, not auto-applied")
+        detail.append((team, cur, "QB", "QB CHANGE", "Starter", -round(pts, 2),
+                       "REVIEW -- QB change (depth chart)"))
+    return {"flags": flags, "suggested": suggested, "detail": detail}
+
+
 def review_injuries(injuries_df: pd.DataFrame | None, week: int, depth_df: pd.DataFrame | None = None,
                      roster_df: pd.DataFrame | None = None) -> dict:
     """

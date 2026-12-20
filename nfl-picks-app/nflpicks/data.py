@@ -293,6 +293,86 @@ def load_injuries(season: int, week: int) -> pd.DataFrame | None:
     return filtered
 
 
+def load_qb_depth_comparison(season: int) -> dict:
+    """
+    Week-over-week starting-QB comparison from the depth-chart file:
+    {team: {"previous_qb": name, "current_qb": name}} where QB1 is the
+    lowest pos_rank QB in a snapshot. "Current" is the latest snapshot;
+    "previous" is the most recent snapshot at least 5 days older, so
+    the comparison spans roughly a week rather than comparing two
+    snapshots from the same day. Returns {} (with the reason recorded
+    in diagnostics) when the file can't be fetched, has no timestamp
+    column, or has no snapshot old enough to compare against.
+
+    Feeds injuries.qb_change_review() in the weekly run (batch 1,
+    item 5). The depth file is the same one load_depth_charts()
+    reads; it is fetched again here rather than threaded through,
+    matching how the other loaders each own their fetch.
+    """
+    url = config.DEPTH_CHARTS_URL_TMPL.format(season=season)
+    try:
+        df = _fetch_csv(url)
+    except Exception as e:
+        log.warning("depth chart fetch for QB comparison failed: %s", e)
+        _record("QB depth-chart comparison", False, f"URL: {url} -- Error: {e}")
+        return {}
+    name_col = next((c for c in ("player_name", "full_name", "name") if c in df.columns), None)
+    if "dt" not in df.columns or "pos_rank" not in df.columns or name_col is None:
+        _record("QB depth-chart comparison", False,
+                f"URL: {url} -- fetched {len(df)} rows but the 2025+ snapshot columns "
+                f"(dt / pos_rank / player name) are missing. Columns found: {list(df.columns)}")
+        return {}
+    if "pos_abb" in df.columns:
+        qbs = df[df["pos_abb"] == "QB"]
+    elif "pos_name" in df.columns:
+        qbs = df[df["pos_name"] == "Quarterback"]
+    else:
+        _record("QB depth-chart comparison", False,
+                f"URL: {url} -- no QB position column (pos_abb / pos_name) found.")
+        return {}
+    qbs = qbs.copy()
+    qbs["dt_parsed"] = pd.to_datetime(qbs["dt"], errors="coerce", utc=True)
+    qbs = qbs[qbs["dt_parsed"].notna()]
+    if qbs.empty:
+        _record("QB depth-chart comparison", False, f"URL: {url} -- no QB rows with a parseable timestamp.")
+        return {}
+    current_dt = qbs["dt_parsed"].max()
+    older = qbs[qbs["dt_parsed"] <= current_dt - pd.Timedelta(days=5)]
+    if older.empty:
+        _record("QB depth-chart comparison", True,
+                f"URL: {url} -- only one depth-chart snapshot window so far "
+                f"(latest {current_dt.date()}); no snapshot >=5 days older to compare QB1s against yet.")
+        return {}
+    previous_dt = older["dt_parsed"].max()
+
+    def _qb1(frame: pd.DataFrame, when) -> dict[str, str]:
+        out: dict[str, str] = {}
+        snap = frame[frame["dt_parsed"] == when]
+        for _, row in snap.iterrows():
+            try:
+                rank = int(row.get("pos_rank"))
+            except (TypeError, ValueError):
+                continue
+            team = config.normalize_team(row.get("team"))
+            name = str(row.get(name_col) or "").strip()
+            if not name:
+                continue
+            if team not in out or rank < out[team][0]:
+                out[team] = (rank, name)
+        return {t: n for t, (_, n) in out.items()}
+
+    current = _qb1(qbs, current_dt)
+    previous = _qb1(qbs, previous_dt)
+    comparison = {
+        t: {"previous_qb": previous.get(t), "current_qb": current.get(t)}
+        for t in sorted(set(previous) | set(current))
+    }
+    _record("QB depth-chart comparison", True,
+            f"URL: {url} -- QB1 per team from the {current_dt.date()} snapshot vs "
+            f"{previous_dt.date()} ({len(comparison)} teams compared).")
+    return comparison
+
+
 def load_team_stats(season: int, week: int | None = None) -> pd.DataFrame | None:
     """Load team EPA stats. If `week` is given, only rows for weeks
     strictly before that week are returned (point-in-time, backtest

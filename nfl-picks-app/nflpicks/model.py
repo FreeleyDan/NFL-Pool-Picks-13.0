@@ -139,8 +139,12 @@ def predict_game(
     r_away = team_ratings.get(away, 0.0) + manual_adj.get(away, 0.0) + inj_a
 
     rest_adj = _rest_adjustment(row.get("home_rest"), row.get("away_rest"))
-    # Divisional multiplier is now config.DIV_MULTIPLIER (1.0 since
-    # 2026-11-04; the old hardcoded 0.9 was not supported by backtest).
+    # Divisional multiplier comes from config.DIV_MULTIPLIER (0.9 --
+    # kept deliberately: the situational study argued for removing
+    # it, the harness ablation argued the other way, neither proven;
+    # see the config.py note. backtest.py reads the same config
+    # value, so live and backtest agree. An earlier comment here
+    # claimed 1.0 -- that was wrong; the config value governs.)
     div_mult = getattr(config, "DIV_MULTIPLIER", 1.0) if _is_div_game(row.get("div_game")) else 1.0
     effective_hfa = 0.0 if _is_neutral(row.get("location")) else hfa
     # Travel is OFF by default (config.TRAVEL_ENABLED=False); when

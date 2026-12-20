@@ -326,6 +326,45 @@ def _run():
     roster_df = data.load_weekly_roster(config.SEASON, week)
     inj_review = injuries.review_injuries(inj_df, week, depth_df, roster_df)
 
+    # QB-change review signal (batch 1, item 5): the suggestion
+    # function existed since batch 1 but had NO caller -- a starting
+    # QB change visible in the depth charts never surfaced anywhere
+    # in the app. FIXED 2026-12-19 (app audit): compare the latest
+    # depth-chart snapshot's QB1 per team against a snapshot from
+    # ~a week earlier and merge the review-only rows into the injury
+    # review, so they land in the Injury Review tab, the picks'
+    # injury flags, and the Thursday review queue. Review-only like
+    # the rest of the injury system (INJ_AUTO_APPLY stays False);
+    # teams whose old QB is already flagged OUT/DOUBTFUL by the
+    # injury report are skipped (that path carries the full starter
+    # value). A failure here must never break the run.
+    try:
+        qb_comparison = data.load_qb_depth_comparison(config.SEASON)
+        qb_changes = injuries.qb_change_review(qb_comparison, inj_review["detail"])
+        if qb_changes["detail"]:
+            inj_review["detail"].extend(qb_changes["detail"])
+            for t, pts in qb_changes["suggested"].items():
+                merged = inj_review["suggested"].get(t, 0.0) + pts
+                inj_review["suggested"][t] = -min(config.MAX_SUGGESTED_INJ_ADJ, abs(merged))
+            for t, fl in qb_changes["flags"].items():
+                inj_review["flags"].setdefault(t, []).extend(fl)
+            changed = "; ".join(
+                f"{d[0]}: {qb_comparison[d[0]]['previous_qb']} -> {qb_comparison[d[0]]['current_qb']}"
+                for d in qb_changes["detail"])
+            data._record("QB change check (depth charts)", True,
+                         f"{len(qb_changes['detail'])} starting-QB change(s) vs the depth-chart "
+                         f"snapshot from ~a week ago (review-only {config.QB_CHANGE_REVIEW_PTS} pt "
+                         f"suggestion each, never auto-applied): {changed}")
+        else:
+            data._record("QB change check (depth charts)", True,
+                         "No starting-QB changes vs the depth-chart snapshot from ~a week ago "
+                         "(or every change is already covered by an OUT/DOUBTFUL injury flag).")
+    except Exception as exc:
+        log.warning("QB change check failed (continuing without it): %s", exc)
+        data._record("QB change check (depth charts)", False,
+                     f"QB-change comparison failed ({exc}) -- injury review above is unaffected, "
+                     "but a depth-chart QB change this week would not be flagged.")
+
     # Per-team reporting coverage for THIS week's games. NFL injury report
     # timing is genuinely uneven within a week: a Thursday-game team's
     # FINAL report is due the preceding Wednesday, while a Sunday-game
