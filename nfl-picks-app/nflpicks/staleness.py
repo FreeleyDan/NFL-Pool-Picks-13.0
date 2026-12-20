@@ -7,10 +7,14 @@ beat the pool line ATS, does fading it, or does neither -- and does the
 answer depend on how far the line moved?
 
 What this module is NOT:
-* It is NOT a pick input. STALENESS_LIVE stays False and nothing in
-  model.py, weekly_run.py or dashboard.py reads this module. A staleness
-  score is only ever promoted on a walk-forward win, and no such win
-  exists (see README batch-3 section).
+* It is NOT a pick input. STALENESS_LIVE stays False and no pick
+  path reads this module. weekly_run.py calls auto_report() once
+  per run (added 2026-12-19, audit item 2.4) purely to save a
+  descriptive Data Health diagnostic; model.py and dashboard.py
+  never read this module, and the diagnostic is never fed back
+  into a prediction. A staleness score is only ever promoted on a
+  walk-forward win, and no such win exists (see README batch-3
+  section).
 * It does NOT duplicate the line-move flag. db.get_line_moves() and
   review_queue.py already flag pool-vs-closing moves >= 1 pt and edge
   flips for Thursday review; that flagging is untouched. This module

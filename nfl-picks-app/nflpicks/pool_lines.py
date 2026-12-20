@@ -74,6 +74,14 @@ What this module is NOT:
   needs a model margin, both lines, and a result to enter the
   comparison; anything else is counted unmatched/ungraded, never
   invented.
+* It is not an override writer: import_pool_snapshots() (added
+  2026-12-19, Dec 19 audit item 2.2) writes supplied lines into
+  db.line_snapshots as source 'pool', COMPLETED weeks only, feeding
+  the line-move display (db.get_line_moves / review queue) and the
+  staleness report's snapshot pairs. It never writes
+  pool_line_overrides, so an imported line can flag a game for
+  review but can never drive, move, or switch a pick -- the pick
+  path reads overrides only.
 * It does not read games.csv itself (except through the CLI, which
   reuses backtest.load_games_frame/evaluate_variant). Callers pass
   rows; the pure functions take lists of dicts, so they are
@@ -85,6 +93,7 @@ import argparse
 import csv
 import io
 import json
+import math
 from pathlib import Path
 
 from . import config
@@ -368,6 +377,155 @@ def attach_pool_lines(backtest_rows, pool_rows) -> list[dict]:
     return out
 
 
+def _schedule_rows(games) -> list[dict]:
+    """Normalize a schedule (pandas DataFrame or iterable of dicts)
+    to a list of plain dicts, so the completion logic below needs
+    no pandas import -- same convention as the rest of this module."""
+    if games is None:
+        return []
+    if hasattr(games, "to_dict"):
+        return games.to_dict("records")
+    return [dict(r) for r in games]
+
+
+def _is_final(row: dict) -> bool:
+    """A schedule row is final when it carries a result: the
+    `result` home-margin column non-null (the same played test
+    data.split_games uses), else both scores present."""
+    def _num(v):
+        if v is None:
+            return None
+        if isinstance(v, float) and math.isnan(v):
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    if _num(row.get("result")) is not None:
+        return True
+    return _num(row.get("home_score")) is not None and _num(row.get("away_score")) is not None
+
+
+def completion_index(games) -> dict:
+    """Which games and weeks are COMPLETE in a schedule frame.
+
+    Returns {"final_keys": {(season, week, home_team, away_team)},
+    "complete_weeks": {(season, week)}, "n_games", "n_final"}.
+    A (season, week) is a completed week when the frame holds at
+    least one game for it and EVERY game in it is final -- the
+    import gate below, so one Thursday-night final can never pull
+    the rest of its week's pool lines into the snapshots early."""
+    final_keys: set[tuple] = set()
+    week_totals: dict[tuple, int] = {}
+    week_finals: dict[tuple, int] = {}
+    for r in _schedule_rows(games):
+        try:
+            season = int(r["season"])
+            week = int(r["week"])
+            home = config.normalize_team(r["home_team"])
+            away = config.normalize_team(r["away_team"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if home is None or away is None:
+            continue
+        wk = (season, week)
+        week_totals[wk] = week_totals.get(wk, 0) + 1
+        if _is_final(r):
+            week_finals[wk] = week_finals.get(wk, 0) + 1
+            final_keys.add((season, week, home, away))
+    complete_weeks = {wk for wk, tot in week_totals.items()
+                      if week_finals.get(wk, 0) == tot}
+    return {"final_keys": final_keys, "complete_weeks": complete_weeks,
+            "n_games": sum(week_totals.values()),
+            "n_final": sum(week_finals.values())}
+
+
+def import_pool_snapshots(db_path: str | None = None, games=None,
+                          csv_path: str | Path | None = None) -> dict:
+    """One-way import of supplied pool lines into db.line_snapshots
+    as source='pool' snapshots, COMPLETED weeks only (Dec 19 audit
+    item 2.2; approved by Jakob 2026-12-19).
+
+    WHY THIS CANNOT TOUCH A PICK: the live pick path reads pool
+    lines ONLY from db.pool_line_overrides (weekly_run ->
+    db.get_pool_line_overrides -> model.predict_week). Nothing in
+    the pick path reads line_snapshots back; that table is read by
+    db.get_line_moves (dashboard line-move display and the review
+    queue's LINE_MOVE / EDGE_FLIP reasons) and by
+    db.get_snapshot_pairs (the staleness report). This import
+    writes ONLY to line_snapshots, never to pool_line_overrides,
+    so an imported line can flag a game for review but can never
+    drive, move, or switch a pick.
+
+    Gate: a CSV row is imported only when its (season, week) is a
+    completed week in `games` (every game the frame holds for
+    that week is final) AND its own game is final in the frame.
+    Rows for in-progress or future weeks, and rows whose game is
+    not in the schedule at all, are skipped and counted.
+
+    Idempotent: db.save_line_snapshot upserts on (season, week,
+    home, away, source), so re-running replaces the same rows with
+    the same values; `already_present` counts rows whose stored
+    value already equalled the CSV value and `imported` counts
+    rows newly written or corrected.
+
+    `games` is the schedule (data.load_games output, or any frame /
+    row list with season, week, home_team, away_team and a result
+    or scores). With no schedule the import refuses (status
+    "no_schedule") rather than guess which weeks are complete.
+    The empty CSV state is reported as status "empty", never faked."""
+    from . import db as db_mod
+
+    loaded = load_pool_lines_file(csv_path)
+    if loaded["status"] != "ok":
+        return {"status": "empty", "note": loaded["note"],
+                "errors": loaded["errors"], "imported": 0,
+                "already_present": 0, "skipped_incomplete_week": 0,
+                "skipped_no_final_game": 0, "weeks_imported": []}
+    if games is None:
+        return {"status": "no_schedule",
+                "note": ("No schedule supplied -- cannot tell which weeks are "
+                         "complete, so nothing was imported. Pass the "
+                         "data.load_games() frame."),
+                "errors": loaded["errors"], "imported": 0,
+                "already_present": 0, "skipped_incomplete_week": 0,
+                "skipped_no_final_game": 0, "weeks_imported": []}
+    idx = completion_index(games)
+    existing: dict[tuple, float] = {}
+    with db_mod.connect(db_path) as conn:
+        for r in conn.execute(
+                "SELECT season, week, home_team, away_team, line "
+                "FROM line_snapshots WHERE source='pool'").fetchall():
+            existing[(r["season"], r["week"], r["home_team"], r["away_team"])] = r["line"]
+    imported = already = skip_week = skip_game = 0
+    weeks: set[tuple] = set()
+    for row in loaded["rows"]:
+        key = (row["season"], row["week"], row["home_team"], row["away_team"])
+        if (row["season"], row["week"]) not in idx["complete_weeks"]:
+            skip_week += 1
+            continue
+        if key not in idx["final_keys"]:
+            skip_game += 1
+            continue
+        if existing.get(key) == row["pool_spread"]:
+            already += 1
+        else:
+            imported += 1
+        db_mod.save_line_snapshot(row["season"], row["week"], row["home_team"],
+                                  row["away_team"], "pool", row["pool_spread"],
+                                  db_path=db_path)
+        weeks.add((row["season"], row["week"]))
+    return {"status": "ok", "imported": imported, "already_present": already,
+            "skipped_incomplete_week": skip_week,
+            "skipped_no_final_game": skip_game,
+            "weeks_imported": sorted(weeks), "errors": loaded["errors"],
+            "note": (f"{imported} pool snapshot(s) written, {already} already "
+                     f"present, {skip_week} skipped (week not complete), "
+                     f"{skip_game} skipped (no final game in schedule). "
+                     "Snapshots are display/staleness data only -- they "
+                     "never drive a pick.")}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Grade point-in-time backtest picks against past pool lines.")
@@ -379,6 +537,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="e.g. 2019-2025 or 2024,2025 (only with --games-csv)")
     parser.add_argument("--sample", action="store_true",
                         help="print the SAMPLE pool-lines CSV and exit")
+    parser.add_argument("--import-snapshots", action="store_true",
+                        help="import the CSV's completed-week pool lines into "
+                             "line_snapshots (source 'pool'); requires "
+                             "--games-csv to judge completeness; never "
+                             "touches pool_line_overrides or any pick")
+    parser.add_argument("--db", required=False, default=None,
+                        help="SQLite DB path for --import-snapshots "
+                             "(default: config.DB_PATH)")
     args = parser.parse_args(argv)
     if args.sample:
         print(SAMPLE_CSV, end="")
@@ -404,6 +570,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         seasons = [int(s) for s in args.seasons.split(",")]
     games = backtest_mod.load_games_frame(pd.read_csv(args.games_csv, low_memory=False))
+    if args.import_snapshots:
+        result = import_pool_snapshots(db_path=args.db, games=games,
+                                       csv_path=args.pool_csv)
+        print(json.dumps(result, indent=2))
+        return 0
     summary = backtest_mod.evaluate_variant(games, seasons, "baseline")
     rows = summary["_games"].to_dict("records")
     graded = grade_pool_lines(rows, loaded["rows"])

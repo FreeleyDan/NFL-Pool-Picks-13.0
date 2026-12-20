@@ -12,6 +12,7 @@ the included GitHub Actions workflow. It:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import smtplib
 from email.mime.text import MIMEText
@@ -188,6 +189,99 @@ def _apply_turnover_adjustment(team_ratings: dict, team_stats) -> dict:
                      "Team stats unavailable or missing turnover columns (expected before the season "
                      "starts) -- no adjustment applied this run.")
     return turnover_luck_adj
+
+
+def _import_pool_line_snapshots(games, db_path: str | None = None,
+                                csv_path: str | None = None) -> dict | None:
+    """Import supplied pool lines (pool_lines_2026.csv, via
+    config.POOL_LINES_CSV_PATH or `csv_path`) into line_snapshots
+    as source 'pool', COMPLETED weeks only (Dec 19 audit item 2.2,
+    approved by Jakob 2026-12-19). This feeds the dashboard
+    line-moves section, the review queue's LINE_MOVE / EDGE_FLIP
+    reasons, and the staleness report's snapshot pairs -- all of
+    which were permanently empty while pool lines lived only on
+    Barbara's sheets. The import writes ONLY line_snapshots,
+    never pool_line_overrides, so it cannot drive or switch a
+    pick (the pick path reads overrides only). Never raises: a
+    failed import must not break a run whose picks are saved."""
+    from nflpicks import pool_lines as pool_lines_mod
+
+    try:
+        result = pool_lines_mod.import_pool_snapshots(
+            db_path=db_path, games=games, csv_path=csv_path)
+    except Exception as exc:
+        log.warning("Pool line snapshot import failed (continuing): %s", exc)
+        data._record("Pool line snapshot import", False,
+                     f"Import raised ({exc}) -- line_snapshots unchanged; "
+                     "picks are unaffected (snapshots never drive picks).")
+        return None
+    if result["status"] == "empty":
+        data._record("Pool line snapshot import", True,
+                     f"No pool-line import this run: {result['note']}")
+    elif result["status"] != "ok":
+        data._record("Pool line snapshot import", False,
+                     f"Import did not run: {result.get('note', result['status'])}")
+    else:
+        weeks = ", ".join(f"{s} wk{w}" for s, w in result["weeks_imported"]) or "none"
+        detail = (f"Imported {result['imported']} new pool snapshot(s) "
+                  f"({result['already_present']} already present) for completed "
+                  f"weeks: {weeks}. Skipped {result['skipped_incomplete_week']} "
+                  f"row(s) from incomplete/future weeks and "
+                  f"{result['skipped_no_final_game']} row(s) with no final game "
+                  "in the schedule. Snapshots feed line-move display and "
+                  "staleness only -- picks still read pool_line_overrides, "
+                  "never snapshots.")
+        if result["errors"]:
+            detail += " CSV notes: " + " | ".join(result["errors"][:3])
+        data._record("Pool line snapshot import", True, detail)
+    return result
+
+
+def _run_staleness_report(played, db_path: str | None = None,
+                          threshold: int | None = None) -> dict | None:
+    """Run the pool-line staleness auto-report and record it as a
+    Data Health diagnostic (Dec 19 audit item 2.4, approved by
+    Jakob 2026-12-19). DESCRIPTIVE ONLY: the report is recorded
+    as a diagnostic string and returned for logging; no pick path
+    reads it, and this function never reads the STALENESS_LIVE
+    flag (it stays False and unread by design). Below the
+    completed-pairs gate (config.STALENESS_MIN_COMPLETED_PAIRS)
+    the report correctly says not_enough_data and grades nothing
+    -- that is the expected state until enough pool+closing pairs
+    accumulate, not an error. Never raises."""
+    from nflpicks import staleness as staleness_mod
+
+    try:
+        results: dict[tuple, float] = {}
+        if played is not None and len(played):
+            for r in played.itertuples():
+                margin = getattr(r, "result", None)
+                if margin is None or (isinstance(margin, float) and math.isnan(margin)):
+                    hs = getattr(r, "home_score", None)
+                    as_ = getattr(r, "away_score", None)
+                    if hs is None or as_ is None:
+                        continue
+                    margin = float(hs) - float(as_)
+                results[(config.SEASON, int(r.week), r.home_team, r.away_team)] = float(margin)
+        report = staleness_mod.auto_report(db_path=db_path, results=results,
+                                           threshold=threshold)
+    except Exception as exc:
+        log.warning("Staleness auto-report failed (continuing): %s", exc)
+        data._record("Pool-line staleness report", False,
+                     f"Auto-report raised ({exc}) -- no staleness numbers this "
+                     "run. Descriptive only; picks are unaffected.")
+        return None
+    detail = (f"status={report.get('status')}: {report.get('n_completed_pairs')} "
+              f"completed pool+closing pairs (gate {report.get('threshold')}, "
+              f"{report.get('pairs_needed')} short); {report.get('n_snapshot_pairs')} "
+              "snapshot pairs in the database. Descriptive only -- no staleness "
+              "score is promoted and no pick path reads this report.")
+    if report.get("status") == "ready":
+        follow = (report.get("follow") or {}).get("ats_pct")
+        fade = (report.get("fade") or {}).get("ats_pct")
+        detail += f" Follow ATS% {follow}, fade ATS% {fade} (report only)."
+    data._record("Pool-line staleness report", True, detail)
+    return report
 
 
 def _run():
@@ -494,6 +588,19 @@ def _run():
     _save_what_changed(config.SEASON, week, previous_state,
                        predictions, team_ratings, inj_review["detail"])
     db.save_model_log(config.SEASON, predictions)
+
+    # Pool-line snapshot import + staleness auto-report (Dec 19
+    # audit items 2.2/2.4, approved by Jakob 2026-12-19): import
+    # the supplied pool lines into line_snapshots for COMPLETED
+    # weeks so the line-moves section, the review queue's
+    # LINE_MOVE/EDGE_FLIP reasons and the staleness pairs have
+    # real data, then run the (descriptive-only) staleness
+    # auto-report over the snapshots now in the DB. Both helpers
+    # record their own diagnostics and never raise; neither can
+    # touch a pick (snapshots are display-only, the staleness
+    # report is a diagnostic).
+    _import_pool_line_snapshots(games)
+    _run_staleness_report(played)
 
     # ---- Backfill: log any already-completed games this season that
     # never got a prediction recorded (e.g. the logging feature was added

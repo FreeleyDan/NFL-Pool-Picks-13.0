@@ -106,6 +106,11 @@ CREATE TABLE IF NOT EXISTS pool_line_overrides (
 -- the dashboard flags edge flips and >1 pt moves for Thursday review.
 -- The pool line is NEVER auto-switched: it is what the user is judged
 -- against, so a move only ever produces a review flag.
+-- 'pool' rows may also be backfilled by pool_lines.import_pool_snapshots()
+-- from a supplied pool-lines CSV (completed weeks only, added
+-- 2026-12-19, audit item 2.2). That import is one-way display data:
+-- it never writes pool_line_overrides, so an imported line can flag
+-- a game but can never drive a pick.
 -- Market cross-checks (batch 2, item 6, added 2026-11-04): all three
 -- market lines for a game (spread, both moneylines, total) plus the
 -- computed cross-check flags, one row per game. This is a LOG, not a
