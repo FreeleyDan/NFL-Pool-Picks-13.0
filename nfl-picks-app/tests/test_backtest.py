@@ -93,7 +93,8 @@ class TestConfigAndModel(unittest.TestCase):
         # Harness ablation div09 vs div1 was noise (paired z=1.13), so
         # the original 0.9 stays; see config.py comment.
         self.assertEqual(config.DIV_MULTIPLIER, 0.9)
-        self.assertEqual(config.PRIOR_FADE_GAMES, 12)
+        # Owner restored his original fade 6 on 2026-12-20; see config.py.
+        self.assertEqual(config.PRIOR_FADE_GAMES, 6)
 
     def test_travel_off_by_default(self):
         self.assertFalse(config.TRAVEL_ENABLED)

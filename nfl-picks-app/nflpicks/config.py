@@ -28,12 +28,16 @@ TEAM_STATS_URL_TMPL = "https://github.com/nflverse/nflverse-data/releases/downlo
 MARGIN_CAP = 21          # cap blowouts before they distort SRS ratings
 RECENT_HALF_LIFE_GAMES = 5   # exponential recency weighting half-life, in games
 PRIOR_REGRESSION = 0.55  # how much of a team's prior-season SRS rating carries into game 1
-# CHANGED 2026-11-04 (backtest items 1/6): was 6. Point-in-time backtest
-# 2019-2025 (n=1,871, paired test) found fade-12 beats fade-6 by +2.19 pp
-# ATS (49.84% vs 47.65%, paired z=2.77) and MAE -0.31 pts; fade-10 was
-# +1.42 pp. Still below 50% and below ~52.4% breakeven, and 3 variants were
-# tried, so this is a model-quality improvement, not a betting edge.
-PRIOR_FADE_GAMES = 12    # current-season games needed before prior season is ignored
+# RESTORED 2026-12-20 at the owner's direction: back to his original 6.
+# History: changed 6 to 12 on 2026-11-04 based on a point in time backtest
+# against closing lines only (2019 to 2025, fade 12 ahead by about 2 points
+# of ATS accuracy there). That test was never run against this pool's own
+# lines. On the pool's actual lines for Weeks 9 to 14 of 2026, fade 6 went
+# 41-43-3 and fade 12 went 35-49-3, and the owner's standings fell from
+# tied 5th (through Week 8, on the original setting) to 21st. Long run
+# closing line tests still lean slightly toward 12; his pool data leans
+# toward 6, and the owner's setting governs.
+PRIOR_FADE_GAMES = 6     # current-season games needed before prior season is ignored
 SRS_MAX_ITERS = 100
 SRS_TOLERANCE = 1e-4
 # Damped SRS (see ratings.py) needs more iterations than undamped to
